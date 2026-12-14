@@ -39,6 +39,9 @@ def init():
       religion text default '', education text default '', city text default '');
     create table if not exists interests(id integer primary key, from_id int, to_id int, status text default 'pending');
     create table if not exists messages(id integer primary key, from_id int, to_id int, body text, ts real);
+    create table if not exists presence(user_id integer not null, session_id text not null,
+      last_seen real not null, signed_out integer not null default 0, primary key(user_id,session_id));
+    create index if not exists presence_user_seen on presence(user_id,last_seen);
     create table if not exists reports(id integer primary key, reporter int, target int, reason text, status text default 'open', ts real);
     create table if not exists shortlists(user_id int not null, target_id int not null, ts real not null, primary key(user_id,target_id));
     create table if not exists blocks(user_id int not null, target_id int not null, ts real not null, primary key(user_id,target_id));
@@ -324,9 +327,52 @@ def respond(iid: int, action: str, u=Depends(active)):
 def chat_ok(u, oid):
     visible_target(u, oid)
     if istat(u["id"], oid) != "accepted": raise HTTPException(403, "Chat opens after an interest is accepted")
+PRESENCE_TTL = 60
+
+class PresenceUpdate(BaseModel):
+    session_id: str
+
+def validate_session(session_id):
+    if not 16 <= len(session_id) <= 100:
+        raise HTTPException(400, "Invalid presence session")
+
+@app.post("/api/presence")
+def heartbeat(b: PresenceUpdate, u=Depends(active)):
+    validate_session(b.session_id)
+    q("""insert into presence(user_id,session_id,last_seen,signed_out) values(?,?,?,0)
+      on conflict(user_id,session_id) do update set last_seen=excluded.last_seen,signed_out=0""",
+      (u["id"], b.session_id, time.time()), write=True)
+    return {"ok": True}
+
+@app.post("/api/presence/offline")
+def offline(b: PresenceUpdate, u=Depends(active)):
+    validate_session(b.session_id)
+    q("update presence set signed_out=1 where user_id=? and session_id=?", (u["id"],b.session_id), write=True)
+    return {"ok": True}
+
+def presence_for(uid):
+    now = time.time()
+    p = q("""select max(last_seen) last_seen,
+      max(case when signed_out=0 and last_seen>=? then 1 else 0 end) online
+      from presence where user_id=?""", (now-PRESENCE_TTL,uid), one=True)
+    return {"online": bool(p["online"]), "last_seen": p["last_seen"]}
+
 @app.get("/api/chats")
 def chats(u=Depends(active)):
-    return [i["user"] for i in interests(u) if i["status"] == "accepted"]
+    out = []
+    seen = set()
+    for i in interests(u):
+        if i["status"] != "accepted": continue
+        c = i["user"]
+        uid = c["id"]
+        if uid in seen: continue
+        target = q("select status,role from users where id=?", (uid,), one=True)
+        if not target or target["status"] != "active" or target["role"] != "user": continue
+        seen.add(uid)
+        latest = q("""select body,ts from messages where (from_id=? and to_id=?) or
+          (from_id=? and to_id=?) order by id desc limit 1""", (u["id"],uid,uid,u["id"]), one=True)
+        out.append({**c, **presence_for(uid), "last_message": latest})
+    return sorted(out, key=lambda c: -(c["last_message"]["ts"] if c["last_message"] else 0))
 @app.get("/api/chat/{oid}")
 def history(oid: int, u=Depends(active)):
     chat_ok(u, oid)
