@@ -38,6 +38,9 @@ def init():
     create table if not exists interests(id integer primary key, from_id int, to_id int, status text default 'pending');
     create table if not exists messages(id integer primary key, from_id int, to_id int, body text, ts real);
     create table if not exists reports(id integer primary key, reporter int, target int, reason text, status text default 'open', ts real);
+    create table if not exists shortlists(user_id int not null, target_id int not null, ts real not null, primary key(user_id,target_id));
+    create table if not exists blocks(user_id int not null, target_id int not null, ts real not null, primary key(user_id,target_id));
+    create index if not exists blocks_target on blocks(target_id,user_id);
     create table if not exists face_flags(id integer primary key, user_id int, match_id int, status text default 'pending', ts real);
     """)
     if not c.execute("select 1 from users").fetchone():
@@ -104,8 +107,24 @@ def score(p, c):
         if p[k]: t += w; s += w if p[k].lower() == (c[k] or "").lower() else 0
     return round(100 * s / t)
 
+def blocked(a, b):
+    return bool(q("select 1 from blocks where (user_id=? and target_id=?) or (user_id=? and target_id=?)", (a,b,b,a), one=True))
+
+def visible_target(u, uid):
+    c = q("select * from users where id=? and status='active' and role='user'", (uid,), one=True)
+    if not c or uid == u["id"] or blocked(u["id"], uid):
+        raise HTTPException(404, "Profile not found")
+    return c
+
+def member_pub(c):
+    result = pub(c)
+    result.pop("dob", None)
+    return result
+
 def candidates(u):
-    return q("select * from users where role='user' and status='active' and gender<>? and id<>?", (u["gender"], u["id"]))
+    return q("""select * from users where role='user' and status='active' and gender<>? and id<>?
+      and not exists(select 1 from blocks where (user_id=? and target_id=users.id) or (target_id=? and user_id=users.id))""",
+      (u["gender"], u["id"], u["id"], u["id"]))
 @app.get("/")
 def home():
     return {
@@ -171,6 +190,7 @@ def put_me(b: Profile, u=Depends(me)):
 class Prefs(BaseModel): age_min: int = 18; age_max: int = 45; religion: str = ""; education: str = ""; city: str = ""
 @app.put("/api/prefs")
 def put_prefs(b: Prefs, u=Depends(me)):
+    if not 18 <= b.age_min <= b.age_max <= 100: raise HTTPException(400, "Choose an age range between 18 and 100")
     q("update prefs set age_min=?,age_max=?,religion=?,education=?,city=? where user_id=?",
       (b.age_min, b.age_max, b.religion, b.education, b.city, u["id"]), write=True)
     return {"ok": True}
@@ -187,7 +207,8 @@ async def photo(file: UploadFile = File(...), u=Depends(me)):
 
 # ---------- discovery ----------
 def decorate(u, c, p=None):
-    r = pub(c); r["interest"] = istat(u["id"], c["id"])
+    r = member_pub(c); r["interest"] = istat(u["id"], c["id"])
+    r["saved"] = bool(q("select 1 from shortlists where user_id=? and target_id=?", (u["id"], c["id"]), one=True))
     if p: r["score"] = score(p, c)
     return r
 
@@ -197,7 +218,11 @@ def matches(u=Depends(active)):
     return sorted([decorate(u, c, p) for c in candidates(u)], key=lambda x: -x["score"])
 
 @app.get("/api/search")
-def search(age_min: int = 18, age_max: int = 80, religion: str = "", education: str = "", city: str = "", name: str = "", u=Depends(active)):
+def search(age_min: int = 18, age_max: int = 80, religion: str = "", education: str = "", city: str = "", name: str = "",
+           profession: str = "", photo_only: bool = False, sort: str = "recent", u=Depends(active)):
+    if not 18 <= age_min <= age_max <= 100: raise HTTPException(400, "Choose an age range between 18 and 100")
+    if sort not in ("recent", "age_asc", "age_desc", "match"): raise HTTPException(400, "Invalid sort")
+    p = q("select * from prefs where user_id=?", (u["id"],), one=True)
     out = []
     for c in candidates(u):
         a = age(c["dob"]) or 0
@@ -206,21 +231,66 @@ def search(age_min: int = 18, age_max: int = 80, religion: str = "", education: 
         if education and education.lower() not in c["education"].lower(): continue
         if city and city.lower() not in c["city"].lower(): continue
         if name and name.lower() not in c["name"].lower(): continue
-        out.append(decorate(u, c))
-    return out
+        if profession and profession.lower() not in (c["profession"] or "").lower(): continue
+        if photo_only and not c["photo"]: continue
+        out.append(decorate(u, c, p))
+    if sort == "age_asc": return sorted(out, key=lambda x: (x["age"] or 0, x["id"]))
+    if sort == "age_desc": return sorted(out, key=lambda x: (-(x["age"] or 0), x["id"]))
+    if sort == "match": return sorted(out, key=lambda x: -(x.get("score") or 0))
+    return sorted(out, key=lambda x: -x["id"])
 
 @app.get("/api/profile/{uid}")
 def profile(uid: int, u=Depends(active)):
-    c = q("select * from users where id=? and status='active' and role='user'", (uid,), one=True)
-    if not c: raise HTTPException(404, "Profile not found")
-    return decorate(u, c)
+    c = visible_target(u, uid)
+    p = q("select * from prefs where user_id=?", (u["id"],), one=True)
+    return decorate(u, c, p)
+
+# ---------- shortlist and safety ----------
+@app.get("/api/shortlist")
+def shortlist(u=Depends(active)):
+    p = q("select * from prefs where user_id=?", (u["id"],), one=True)
+    rows = q("""select users.* from shortlists join users on users.id=shortlists.target_id
+      where shortlists.user_id=? and users.status='active' and users.role='user'
+      and not exists(select 1 from blocks where (user_id=? and target_id=users.id) or (target_id=? and user_id=users.id))
+      order by shortlists.ts desc""", (u["id"],u["id"],u["id"]))
+    return [decorate(u,c,p) for c in rows]
+
+@app.put("/api/shortlist/{uid}")
+def save_profile(uid: int, u=Depends(active)):
+    visible_target(u, uid)
+    q("insert or ignore into shortlists(user_id,target_id,ts) values(?,?,?)", (u["id"],uid,time.time()), write=True)
+    return {"saved": True}
+
+@app.delete("/api/shortlist/{uid}")
+def unsave_profile(uid: int, u=Depends(active)):
+    q("delete from shortlists where user_id=? and target_id=?", (u["id"],uid), write=True)
+    return {"saved": False}
+
+@app.get("/api/blocks")
+def list_blocks(u=Depends(active)):
+    return q("select users.id,users.name,blocks.ts from blocks join users on users.id=blocks.target_id where blocks.user_id=? order by blocks.ts desc", (u["id"],))
+
+@app.put("/api/blocks/{uid}")
+def block_profile(uid: int, u=Depends(active)):
+    if uid == u["id"] or not q("select 1 from users where id=? and role='user'", (uid,), one=True):
+        raise HTTPException(404, "Profile not found")
+    with sqlite3.connect(DB) as c:
+        c.execute("insert or ignore into blocks(user_id,target_id,ts) values(?,?,?)", (u["id"],uid,time.time()))
+        c.execute("delete from shortlists where (user_id=? and target_id=?) or (user_id=? and target_id=?)", (u["id"],uid,uid,u["id"]))
+        c.execute("delete from interests where (from_id=? and to_id=?) or (from_id=? and to_id=?)", (u["id"],uid,uid,u["id"]))
+    return {"blocked": True}
+
+@app.delete("/api/blocks/{uid}")
+def unblock_profile(uid: int, u=Depends(active)):
+    q("delete from blocks where user_id=? and target_id=?", (u["id"],uid), write=True)
+    return {"blocked": False}
 
 # ---------- interests ----------
 class Send(BaseModel): to_id: int
 @app.post("/api/interests")
 def send(b: Send, u=Depends(active)):
-    t = q("select * from users where id=? and status='active'", (b.to_id,), one=True)
-    if not t or t["gender"] == u["gender"] or t["id"] == u["id"]: raise HTTPException(400, "Cannot send interest to this profile")
+    t = visible_target(u, b.to_id)
+    if t["gender"] == u["gender"]: raise HTTPException(400, "Cannot send interest to this profile")
     s = istat(u["id"], b.to_id)
     if s in ("sent", "accepted", "declined"): raise HTTPException(400, "Interest already " + s)
     if s == "received":
@@ -235,7 +305,8 @@ def interests(u=Depends(active)):
     for i in q("select * from interests where from_id=? or to_id=? order by id desc", (u["id"], u["id"])):
         o = i["to_id"] if i["from_id"] == u["id"] else i["from_id"]
         c = q("select * from users where id=?", (o,), one=True)
-        out.append({"id": i["id"], "status": i["status"], "direction": "sent" if i["from_id"] == u["id"] else "received", "user": pub(c)})
+        if not c or c["status"] != "active" or blocked(u["id"], o): continue
+        out.append({"id": i["id"], "status": i["status"], "direction": "sent" if i["from_id"] == u["id"] else "received", "user": member_pub(c)})
     return out
 
 @app.post("/api/interests/{iid}/{action}")
@@ -243,11 +314,13 @@ def respond(iid: int, action: str, u=Depends(active)):
     if action not in ("accept", "decline"): raise HTTPException(400, "Bad action")
     i = q("select * from interests where id=? and to_id=? and status='pending'", (iid, u["id"]), one=True)
     if not i: raise HTTPException(404, "Interest not found")
+    visible_target(u, i["from_id"])
     q("update interests set status=? where id=?", ("accepted" if action == "accept" else "declined", iid), write=True)
     return {"ok": True}
 
 # ---------- chat (accepted matches only) ----------
 def chat_ok(u, oid):
+    visible_target(u, oid)
     if istat(u["id"], oid) != "accepted": raise HTTPException(403, "Chat opens after an interest is accepted")
 @app.get("/api/chats")
 def chats(u=Depends(active)):
@@ -267,7 +340,9 @@ def say(oid: int, b: Msg, u=Depends(active)):
 class Report(BaseModel): target_id: int; reason: str
 @app.post("/api/report")
 def report(b: Report, u=Depends(active)):
-    if not b.reason.strip(): raise HTTPException(400, "Please give a reason")
+    if b.target_id == u["id"] or not q("select 1 from users where id=? and role='user'", (b.target_id,), one=True):
+        raise HTTPException(404, "Profile not found")
+    if not b.reason.strip() or len(b.reason) > 1000: raise HTTPException(400, "Provide a reason up to 1000 characters")
     q("insert into reports(reporter,target,reason,ts) values(?,?,?,?)", (u["id"], b.target_id, b.reason.strip(), time.time()), write=True)
     return {"ok": True}
 
