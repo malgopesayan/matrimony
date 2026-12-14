@@ -8,7 +8,9 @@ from pydantic import BaseModel
 import face
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB, UP, SECRET = os.path.join(BASE, "matrimony.db"), os.path.join(BASE, "uploads"), "local-dev-secret"
+DB = os.getenv("MATRIMONY_DB", os.path.join(BASE, "matrimony.db"))
+UP = os.getenv("MATRIMONY_UPLOADS", os.path.join(BASE, "uploads"))
+SECRET = os.getenv("MATRIMONY_JWT_SECRET") or "local-dev-secret"
 os.makedirs(UP, exist_ok=True)
 app = FastAPI(title="MatrimonyConnect (local)")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
